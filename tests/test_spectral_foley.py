@@ -666,6 +666,14 @@ def test_measure_pitch_write_sfz_and_cli_target_hz(tmp_path):
     assert measured_hz is not None and err_cents is not None
     assert abs(err_cents) < 0.2
 
+    # A 29 Hz note with its fundamental filtered out reads from its 4th harmonic (116 Hz) under min_hz=90.
+    sub_f0 = 29.1352
+    no_fundamental = sum(np.sin(2.0 * np.pi * k * sub_f0 * t) / k for k in range(2, 9))
+    sub_hz, sub_cents = measure_pitch(no_fundamental, sr, sub_f0, min_hz=90.0)
+    assert sub_hz is not None and abs(sub_hz - sub_f0) < 0.05
+    assert sub_cents is not None and abs(sub_cents) < 0.5
+    assert measure_pitch(tone, sr, target, min_hz=90.0) == (measured_hz, err_cents)
+
     wav_path = tmp_path / "g3.wav"
     sf.write(wav_path, tone, sr, subtype="PCM_24")
 

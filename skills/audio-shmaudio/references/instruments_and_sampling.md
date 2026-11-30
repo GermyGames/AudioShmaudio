@@ -9,9 +9,9 @@ Use [instruments.py](../scripts/instruments.py) (re-exported by [spectral_foley.
 - `resonant_lowpass(audio, sr, freq_hz, q=1.8)` models 2-pole magnetic pickup RLC coil peaks (`~2.8–3.4 kHz` for single coils, `~2.1–2.7 kHz` for humbuckers).
 - `canvas.foley.saturate(*, drive=2.0, bias=0.14, sag=0.0, sag_release=0.12, oversample=4, dc_block_hz=45.0, gain=1.0)` (standalone `saturate(...)`) applies alias-free oversampled $C^\infty$ asymmetric tube saturation, inter-stage coupling-cap DC removal, and envelope-following power-amp sag.
 - `canvas.foley.cabinet(*, preset="guitar_1x12", lp_hz=None, hp_hz=None, micro_reflections=True, gain=1.0)` (standalone `cabinet_filter(...)` / `build_cabinet_ir(...)`) convolves with a zero-latency speaker cabinet IR (`"guitar_1x12"`, `"guitar_4x12"`, `"bass_1x15"`, or `"radio"`).
-- `measure_pitch(audio, sr, target_hz, *, start_sec=0.45, end_sec=1.45)` measures steady-state fundamental and cents error after the initial tension pitch-drop settles (also exposed via `cli.py analyze --target-hz ...`).
+- `measure_pitch(audio, sr, target_hz, *, start_sec=0.45, end_sec=1.45, min_hz=None)` measures steady-state fundamental and cents error after the initial tension pitch-drop settles (also exposed via `cli.py analyze --target-hz ...`). Pass `min_hz` (e.g. `90.0`) for sub-bass notes behind a cabinet or high-pass: the pitch is read from the lowest harmonic at or above it.
 - `write_sfz(path, regions=None, *, groups=None, attack=0.001, release=0.14, amp_veltrack=45.0, global_opcodes=None)` writes DAW/sampler-ready `.sfz` instruments, including `<group>` keyswitch blocks (`sw_lokey`/`sw_hikey`/`sw_last`) and round-robin `seq_length`/`seq_position` opcodes.
-- `write_sf2(path, presets, *, bank_name="AudioShmaudio", bit_depth=24, sample_root=None)` packs multi-preset SoundFont 2.04 (`.sf2`) banks directly from WAV region lists (full 24-bit via `smpl` + `sm24` or 16-bit via `smpl`).
+- `write_sf2(path, presets, *, bank_name="AudioShmaudio", bit_depth=24, sample_root=None)` packs multi-preset SoundFont 2.04 (`.sf2`) banks directly from WAV region lists (full 24-bit via `smpl` + `sm24` or 16-bit via `smpl`). Presets take `attack`, `release`, and `amp_veltrack` (default `45`, matching `write_sfz`). Regions take keys, velocities, `tune`, `pan` (`-1..1`), and `loop_mode` (`1` continuous, `3` until release) with `loop_start`/`loop_end`. The SF2 loop end is exclusive and SFZ `loop_end` is inclusive, so map one region dict to both formats only after converting.
 
 ```python
 from spectral_foley import SpectralCanvas, resonant_lowpass
@@ -32,7 +32,36 @@ layer.cabinet(preset="guitar_1x12")
 canvas.render_mix(layer.audio, "e3_edge.wav", "e3_edge_spec.png", "E3 Edge", subtype="PCM_24")
 ```
 
-## Acoustic realism principles (avoiding cheap MIDI timbre)
+## Unamplified acoustic guitars
+
+Use `synthesize` from [coupled_guitar.py](../scripts/coupled_guitar.py) for the
+acoustic timbre accepted in listening feedback. It models two string
+polarizations and a yielding soundboard as one passive mechanical system.
+String and body exchange energy. The microphone reads body acceleration with
+different modal participation from the bridge. All physical parameters and
+excitation are synthesized; no recorded samples or measured IRs are used.
+
+`synthesize(midi, nylon=False, pluck=.18, seed=7, duration=6.5,
+contact_width=0.0, calibrate=True, fade_out=.75)` returns a 44.1 kHz mono buffer
+and model diagnostics. A zero contact width retains the approved point-pluck
+spectrum; wider contact slightly softens the excitation for quieter velocity
+layers. Calibration measures the mixture of both polarizations and corrects
+small pitch errors while retaining the coupled response. `render_modes` uses
+compiled second-order recurrences equivalent to the original complex modal
+solution. The prototype script remains available for reproduction.
+
+The original waveguide acoustic pack was heard as amplified electric. The
+uncoupled partial/body-filter revision in `acoustic_instruments.py` was heard
+as electronic. Keep those outputs intact; do not substitute either earlier
+model for the accepted coupled timbre. Pitch/headroom/mapping tests establish
+playability, while listener feedback establishes the desired sound character.
+
+`examples/acoustic_guitar_samples.py --full` now builds steel and nylon in
+`output/acoustic_guitars_coupled`, with three velocity layers and two takes.
+The original two output folders and approved prototype are protected from
+accidental overwrite. Earlier generator sources are archived with the outputs.
+
+## Electric/plucked-string realism principles (avoiding cheap MIDI timbre)
 
 1. **Model real fretboard geometry.** Compute effective speaking length `L_eff = L_scale * 2**(-fret / 12)` (e.g., `L_scale = 647.7 mm` for 25.5" Strat scale), scale stiffness `B = min(B0 * 2**(fret / 6), 8e-4)` (`B0 ~ 3e-5` to `8e-5`), and derive fractional `pluck_pos = d_pick / L_eff` and `pickup_pos = d_pickup / L_eff` from fixed millimeter bridge distances. Apply mild finger-fret damping (`~0.90x` `t60_low`, `~0.92x` `t60_hi`) when `fret > 0`.
 2. **Decouple pick-release width from string period.** Never scale the pick-slip pulse duration inversely with `f0` on bass strings: a `1.8 ms` Gaussian pulse plus a low-cutoff leaky integrator crushes `1–4 kHz` energy and turns `E2` into a rubber thump. Keep `pulse_ms` in `0.12–0.46 ms` across the neck (`vel_cutoff_hz ~ 145–540 Hz`) so wound low strings keep steel snap.
@@ -51,6 +80,33 @@ canvas.render_mix(layer.audio, "e3_edge.wav", "e3_edge_spec.png", "E3 Edge", sub
 
 ## Building DAW-ready multisample packs
 
-1. **Multisample grid & format.** Export `44.1 kHz` / `PCM_24` mono WAVs spaced every minor third (3 semitones across 3 octaves = 13 roots) so samplers pitch-shift at most ±1 semitone. Keep onset tight (`~4 ms` pre-attack room) for crisp grid alignment and fade tails cleanly (`tail_rms_db < -60 dB`).
-2. **Velocity staging & SFZ / SF2 mapping.** Separate dynamic layers in both timbre and headroom (e.g., `v1` at `-4.2 dB` peak, `v2` at `-1.2 dB` peak, `pm` at `-2.0 dB` peak) and map them with `write_sfz(..., release=0.14, amp_veltrack=45)` (optionally adding `seq_length`/`seq_position` round-robin variations and `groups` keyswitches) or bundle multiple articulations into one SoundFont bank with `write_sf2(..., bit_depth=24)`.
-3. **Verify across registers.** Check every exported WAV with `measure_pitch` (`|pitch_error_cents| < 2.0`), verify `above_7000_hz < 3%` for cab-filtered electric tones, inspect spectrograms and audio directly across low, mid, and high roots, and assemble a short stereo musical demo built *strictly* from the exported WAVs to verify real-world playability.
+[sample_pack.py](../scripts/sample_pack.py) automates the steps below for any voice function `voice(midi, dynamic, take, sr)`.
+
+- `Instrument(slug, name, program, voice, lokey, hikey, layers, takes=2, release=..., loop=None, pitch_method="peak" | "phase" | "center", pitch_ratio=1.0, ...)` with `VelocityLayer(lovel, hivel, dynamic, peak_db)`. The key span must be a multiple of three.
+- `render_instrument(inst, out_dir, workers)` renders all roots, layers, and takes in parallel, bakes loops (`bake_loop`), normalizes, writes, and re-verifies each file (`loop_seam_report` for loops).
+- `write_instrument(...)` writes the `.sfz` and a single-preset `.sf2`. `preset(...)` feeds `write_sf2` for multi-preset banks.
+- `OfflineSynth` plays SoundFonts through libfluidsynth without an audio device (`note`, `perform` for timed note/CC events). `verify_soundfont(sf2, instruments)` runs the playback checks in step 7.
+
+1. **Multisample grid & format.** Export `44.1 kHz` / `PCM_24` WAVs with roots every minor third, each centred in a three-key zone, so samplers pitch-shift at most ±1 semitone. Keep onset tight (`~4 ms` pre-attack room) for crisp grid alignment and fade tails cleanly (`tail_rms_db < -60 dB`).
+2. **One physical instrument, several performances.** Seed per-note instrument properties (tuning errors, mode splits, bar dimensions) from the note alone and performance properties (strike or pluck position, timing) from note + take. Round robins then sound like one instrument played twice. Drive velocity layers through physics (contact time, felt hardening, pickup or string nonlinearity) so loud layers are brighter, not just louder.
+3. **Velocity staging.** Keep baked layer peaks within ~5 dB (e.g. `-6.5 / -4 / -1.5 dB`) and let `amp_veltrack` (`45–55`) supply the dynamic slope. Wider baked spacing produced `5–7 dB` jumps at layer boundaries. Separate layers by timbre more than by level.
+4. **Release behaviour.** SF2 release is the time to reach `-100 dB`, so a `1–2 s` release kills a freely ringing bar or tine within a fraction of a second. Give undamped instruments (marimba, glockenspiel, kalimba, handpan, bells) `4–6 s`. Give dampered instruments (vibraphone, celesta, electric piano) `0.15–0.35 s`, and tell the user to use the sustain pedal.
+5. **Loops for sustained voices.** Make the voice periodic over the loop: quantize every deterministic component to whole cycles over the loop length, make drift and LFOs periodic, and let onsets settle before the crossfade. Only noise layers then rely on the crossfade. In a plain crossfaded loop, pitch drift decorrelates the two crossfade zones and caused `5–9 dB` dips. SFZ `loop_end` is inclusive and the SF2 loop end is exclusive. Repeat a few samples of the loop start after the loop end for interpolating samplers.
+6. **Mapping.** Use `write_sfz(...)` with `seq_length`/`seq_position` groups for round robin (and `groups` keyswitches if needed). Use `write_sf2(..., bit_depth=24)` for SoundFont banks: SF2 has no portable round robin, so ship the first take.
+7. **Verify the written files, then the sampler.** Re-read every WAV and check pitch, peak, tail, and DC. Choose the pitch measure by source: `measure_pitch` (FFT peak) for steady partials, `phase_pitch` for slowly beating split modes, `spectral_center` for unison clusters (see `cli.py analyze --pitch-method`). Then play the actual `.sf2` offline with `OfflineSynth` / `verify_soundfont`. Check that every key sounds at each layer edge, that keys outside the range are silent, and that playback pitch is right. Check the velocity curve and each layer seam (measure sustained voices in the hold, not the swell), and hold looped notes long enough to prove the loop. Finish with a musical demo performed by the SoundFont itself and inspect its spectrogram.
+8. **Be honest about what tests prove.** Pitch, mapping, headroom, and loop checks establish playability. Realism and appeal are established only by listening. Without audio inspection, use physically grounded parameters and spectrogram review, and say the result is unheard.
+
+## Modal mallets, tines, bells, glass, and pads
+
+[modal_instruments.py](../scripts/modal_instruments.py) holds playable voices built from beam/plate mode physics: `marimba`, `vibraphone` (`motor_hz` for disc tremolo), `glockenspiel`, `celesta`, `tubular_bell`, `kalimba`, `music_box`, `handpan`, `tine_piano`, `glass_harmonica`, `ombak_bronze`, `water_glass`, and `aurora_pad`. `examples/modal_instrument_pack.py` builds them into a verified 14-preset SF2/SFZ collection.
+
+Building blocks for new voices:
+
+- `beam_ratios("free" | "clamped", n)` and `beam_shape(kind, index, x)` give Euler–Bernoulli mode ratios (free bar `1 : 2.756 : 5.404`, cantilever tine `1 : 6.267 : 17.55`) and signed mode shapes for strike-position weighting. Undercut bars (marimba/vibes `1 : 4 : 10`) override the ratios but keep the shapes. Struck near the centre, a bar loses its antisymmetric modes.
+- `contact_pulse(contact_sec, sharpness, sr, rise=0.4)` is a unit-area, hysteretic force pulse: shorter contact = harder mallet. Symmetric pulses cut exact spectral zeros into upper modes, so whole partials vanish at some notes. Keep the rise faster than the fall.
+- `struck(partials, pulse, n, sr)` convolves `(freq, t60, amp, phase)` modes with the pulse. Tines released from a static deflection use cosine-phase modes smoothed by a one-pole release; a Hann release window also puts nulls on the `6.27x` tine partial.
+- `doublet(freq, split_hz, t60, amp, phase, partner)` splits a mode for slow beating. Keep the stronger component exactly on pitch: with slow beats the ear tracks the stronger mode, so centring the pair on the weighted mean reads 2–3 cents flat.
+- Resonators (tubes, boxes, bamboo) are `modal_filter` driven by the bar fundamental; the tube's T60 sets the audible bloom.
+- Tubular bells have no fundamental at the strike note. It is the virtual pitch of modes 4–6 (`≈ 2 : 3 : 4.17` times the strike note), so verify the strike note by measuring mode 4 at `2x`.
+- Electromagnetic pickups: read displacement through a nonlinear flux curve (`1 / sqrt((x - x0)^2 + h^2)`) and differentiate (4x oversampled). An offset `x0` keeps the fundamental; at `x0 = 0` the output doubles in frequency. Velocity then controls the bark.
+- `whole_cycles`, `loop_period`, and `periodic_wobble` build loop-periodic sustained voices (`GLASS_LOOP`, `PAD_LOOP`).

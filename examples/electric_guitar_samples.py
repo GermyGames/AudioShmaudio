@@ -1,8 +1,10 @@
 """Generate realistic, DAW-ready electric guitar samples and SFZ patches via audio-shmaudio.
 
-Synthesizes 26 sustained multisampled electric guitar notes across E2-E5 (13 minor-third
-roots x 2 velocity layers: clean warm neck/mid and dug-in edge-of-breakup) plus 7
-palm-muted bass/mid notes (E2-Bb3), all in 24-bit / 44.1 kHz mono WAV format.
+Synthesizes 27 minor-third roots across Bb0-E7 (MIDI 22-100), each as 2 sustained velocity
+layers (clean warm neck/mid and dug-in edge-of-breakup) plus a palm-muted note: 81 samples in
+24-bit / 44.1 kHz mono WAV format. Roots below the E2 6th string sit on a virtual Bb0 7th string,
+roots above D6 run past the 22nd fret, and every patch maps the full MIDI keyboard (0-127) by
+stretching the outermost roots to the keyboard ends.
 
 Dogfoods `audio-shmaudio` instrument & foley primitives (`plucked_string`,
 `resonant_lowpass`, `saturate`, `cabinet_filter`, `FoleyLayer`, `modal_filter`,
@@ -47,6 +49,7 @@ from spectral_foley import (  # noqa: E402
 )
 
 SR = 44100
+PITCH_MIN_HZ = 90.0  # Lowest frequency pitch is measured at; the amp/cab high-pass removes sub-bass fundamentals
 SUSTAIN_DURATION = 4.0
 PALM_MUTE_DURATION = 1.2
 L_SCALE_MM = 647.7  # 25.5" Stratocaster scale length
@@ -67,6 +70,7 @@ class StringSpec:
     h_detune_cents: float
     pm_t60_low: float
     pm_t60_hi: float
+    virtual: bool = False  # Range-extension string that is not on the physical instrument
 
 
 @dataclass(frozen=True)
@@ -79,6 +83,7 @@ class NoteSpec:
 
 
 STRING_SPECS: Dict[int, StringSpec] = {
+    7: StringSpec(7, "Bb0", 29.1352, True, 1.0e-4, 9.0, 1.50, 0.38, 0.58, 0.200, virtual=True),
     6: StringSpec(6, "E2", 82.4069, True, 7.5e-5, 8.5, 1.45, 0.42, 0.52, 0.185),
     5: StringSpec(5, "A2", 110.0000, True, 5.5e-5, 8.0, 1.38, 0.48, 0.48, 0.172),
     4: StringSpec(4, "D3", 146.8324, True, 4.5e-5, 7.2, 1.28, 0.55, 0.42, 0.160),
@@ -88,6 +93,12 @@ STRING_SPECS: Dict[int, StringSpec] = {
 }
 
 NOTE_SPECS: Tuple[NoteSpec, ...] = (
+    NoteSpec(22, "Bb0", 29.1352, 7, 0),
+    NoteSpec(25, "Db1", 34.6478, 7, 3),
+    NoteSpec(28, "E1", 41.2034, 7, 6),
+    NoteSpec(31, "G1", 48.9994, 7, 9),
+    NoteSpec(34, "Bb1", 58.2705, 7, 12),
+    NoteSpec(37, "Db2", 69.2957, 7, 15),
     NoteSpec(40, "E2", 82.4069, 6, 0),
     NoteSpec(43, "G2", 97.9989, 6, 3),
     NoteSpec(46, "Bb2", 116.5409, 5, 1),
@@ -101,9 +112,15 @@ NOTE_SPECS: Tuple[NoteSpec, ...] = (
     NoteSpec(70, "Bb4", 466.1638, 1, 6),
     NoteSpec(73, "Db5", 554.3653, 1, 9),
     NoteSpec(76, "E5", 659.2551, 1, 12),
+    NoteSpec(79, "G5", 783.9909, 1, 15),
+    NoteSpec(82, "Bb5", 932.3275, 1, 18),
+    NoteSpec(85, "Db6", 1108.7305, 1, 21),
+    NoteSpec(88, "E6", 1318.5102, 1, 24),
+    NoteSpec(91, "G6", 1567.9817, 1, 27),
+    NoteSpec(94, "Bb6", 1864.6550, 1, 30),
+    NoteSpec(97, "Db7", 2217.4610, 1, 33),
+    NoteSpec(100, "E7", 2637.0205, 1, 36),
 )
-
-PALM_MUTE_MIDIS = {40, 43, 46, 49, 52, 55, 58}
 
 # Solid-body alder/maple resonance modes (freq_hz, decay_sec, level)
 SOLID_BODY_MODES: Tuple[Tuple[float, float, float], ...] = (
@@ -251,7 +268,7 @@ def add_guitar_mechanics(
     if velocity_mode != "pm":
         symp_modes: List[Tuple[float, float, float]] = []
         for s_num, s_info in STRING_SPECS.items():
-            if s_num == note.string_num:
+            if s_num == note.string_num or s_info.virtual:
                 continue
             f_sym = s_info.open_hz
             symp_modes.append((f_sym, 1.35, 0.85))
@@ -438,7 +455,7 @@ def run_test_register(out_dir: Path) -> None:
             audio, str(wav_path), str(png_path),
             f"Proto {note.name} ({mode})", target_peak_db=target_peak_for_mode(mode), subtype="PCM_24",
         )
-        f_meas, cents = measure_pitch(audio, SR, note.freq_hz)
+        f_meas, cents = measure_pitch(audio, SR, note.freq_hz, min_hz=PITCH_MIN_HZ)
         print(
             f"{note.name:3s} [{mode:2s}] -> pitch={f_meas} Hz ({cents} cents), "
             f"centroid={diag['weighted_centroid_hz']} Hz, crest={diag['crest_factor_db']} dB, "
@@ -470,12 +487,20 @@ def _resample_semitones(audio: np.ndarray, semitones: float) -> np.ndarray:
     return out
 
 
+def _root_key_bounds(idx: int) -> Tuple[int, int]:
+    """Cover each root +-1 key; the outermost roots stretch to the ends of the MIDI keyboard."""
+    note = NOTE_SPECS[idx]
+    lokey = 0 if idx == 0 else note.midi - 1
+    hikey = 127 if idx == len(NOTE_SPECS) - 1 else note.midi + 1
+    return lokey, hikey
+
+
 def _write_sfz_patches(out_dir: Path) -> None:
     """Write DAW/sampler-ready SFZ instruments using `write_sfz`."""
+    range_tag = f"C-1-G9, sampled {NOTE_SPECS[0].name}-{NOTE_SPECS[-1].name}"
     sust_regions = []
     for idx, note in enumerate(NOTE_SPECS):
-        lokey = note.midi - 1 if idx > 0 else note.midi - 2
-        hikey = note.midi + 1 if idx < len(NOTE_SPECS) - 1 else note.midi + 2
+        lokey, hikey = _root_key_bounds(idx)
         for mode, lovel, hivel in (("v1", 1, 78), ("v2", 79, 127)):
             sust_regions.append({
                 "sample": f"samples/sustained/egtr_sust_{mode}_{note.midi}_{note.name}.wav",
@@ -491,14 +516,14 @@ def _write_sfz_patches(out_dir: Path) -> None:
         attack=0.001,
         release=0.14,
         amp_veltrack=45,
-        header_comment="AudioShmaudio Electric Guitar - Sustained (26 samples, E2-E5, 2 velocity layers)",
+        header_comment=(
+            f"AudioShmaudio Electric Guitar - Sustained ({len(sust_regions)} samples, {range_tag}, 2 velocity layers)"
+        ),
     )
 
-    pm_notes = [n for n in NOTE_SPECS if n.midi in PALM_MUTE_MIDIS]
     pm_regions = []
-    for idx, note in enumerate(pm_notes):
-        lokey = note.midi - 1 if idx > 0 else note.midi - 2
-        hikey = note.midi + 1 if idx < len(pm_notes) - 1 else note.midi + 2
+    for idx, note in enumerate(NOTE_SPECS):
+        lokey, hikey = _root_key_bounds(idx)
         pm_regions.append({
             "sample": f"samples/palm_mute/egtr_pm_{note.midi}_{note.name}.wav",
             "pitch_keycenter": note.midi,
@@ -513,7 +538,7 @@ def _write_sfz_patches(out_dir: Path) -> None:
         attack=0.001,
         release=0.08,
         amp_veltrack=65,
-        header_comment="AudioShmaudio Electric Guitar - Palm Mute (7 samples, E2-Bb3)",
+        header_comment=f"AudioShmaudio Electric Guitar - Palm Mute ({len(pm_regions)} samples, {range_tag})",
     )
     write_sf2(
         out_dir / "electric_guitar.sf2",
@@ -562,11 +587,10 @@ def build_demo_riff_from_samples(out_dir: Path) -> dict:
 
     pm_bank: Dict[int, np.ndarray] = {}
     for note in NOTE_SPECS:
-        if note.midi in PALM_MUTE_MIDIS:
-            wav_p = pm_dir / f"egtr_pm_{note.midi}_{note.name}.wav"
-            data, file_sr = sf.read(wav_p, dtype="float64")
-            assert file_sr == SR
-            pm_bank[note.midi] = data
+        wav_p = pm_dir / f"egtr_pm_{note.midi}_{note.name}.wav"
+        data, file_sr = sf.read(wav_p, dtype="float64")
+        assert file_sr == SR
+        pm_bank[note.midi] = data
 
     def _trigger_sample(
         layer_buf: np.ndarray,
@@ -657,7 +681,7 @@ def build_demo_riff_from_samples(out_dir: Path) -> dict:
 
 
 def run_full_pack(out_dir: Path) -> None:
-    """Render all 33 DAW WAV samples, representative spectrograms, SFZ files, manifest, and stereo demo."""
+    """Render all DAW WAV samples, representative spectrograms, SFZ files, manifest, and stereo demo."""
     sust_dir = out_dir / "samples/sustained"
     pm_dir = out_dir / "samples/palm_mute"
     demo_dir = out_dir / "demo"
@@ -676,8 +700,7 @@ def run_full_pack(out_dir: Path) -> None:
 
     manifest_entries: List[dict] = []
     for note in NOTE_SPECS:
-        modes = ["v1", "v2"] + (["pm"] if note.midi in PALM_MUTE_MIDIS else [])
-        for mode in modes:
+        for mode in ("v1", "v2", "pm"):
             seed = 2000 + note.midi * 17 + (1 if mode == "v1" else (2 if mode == "v2" else 3))
             audio, canvas = synthesize_note(note, mode, seed=seed, stage="full")
             wav_path = (
@@ -695,7 +718,7 @@ def run_full_pack(out_dir: Path) -> None:
                 target_peak_db=target_peak_for_mode(mode),
                 subtype="PCM_24",
             )
-            f_meas, cents = measure_pitch(audio, SR, note.freq_hz)
+            f_meas, cents = measure_pitch(audio, SR, note.freq_hz, min_hz=PITCH_MIN_HZ)
             entry = {
                 "note": note.name,
                 "midi": note.midi,
@@ -736,7 +759,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Synthesize realistic electric guitar sample pack.")
     parser.add_argument("--refinement-only", action="store_true", help="Render E2 Pass 1-4 + MP4.")
     parser.add_argument("--test-register", action="store_true", help="Render cross-register prototypes.")
-    parser.add_argument("--full", action="store_true", help="Render full 33-sample pack, SFZ, and demo.")
+    parser.add_argument("--full", action="store_true", help="Render full sample pack, SFZ, and demo.")
     parser.add_argument(
         "--out-dir",
         type=Path,

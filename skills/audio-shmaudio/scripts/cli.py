@@ -8,9 +8,18 @@ import librosa
 from spectral_foley import (
     compute_diagnostics,
     measure_pitch,
+    phase_pitch,
     save_feedback_spectrogram,
+    spectral_center,
     stitch_progression_video,
 )
+
+
+# peak: FFT peak of a steady partial. phase: phase-slope frequency of the
+# stronger mode of a slowly beating split pair (bells, bars, glass), where the
+# FFT peak wanders with the beat. center: power-weighted centre of a detuned
+# unison cluster (chorused pads).
+PITCH_METHODS = {"peak": measure_pitch, "phase": phase_pitch, "center": spectral_center}
 
 
 def cmd_analyze(args: argparse.Namespace) -> None:
@@ -20,8 +29,11 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     diag = compute_diagnostics(audio, sr, args.wav, out_png)
     if args.target_hz is not None:
         mono = audio.mean(axis=1) if audio.ndim == 2 else audio
-        measured_hz, cents_err = measure_pitch(mono, sr, args.target_hz)
+        start, end = args.window
+        measure = PITCH_METHODS[args.pitch_method]
+        measured_hz, cents_err = measure(mono, sr, args.target_hz, start_sec=start, end_sec=end)
         diag["target_hz"] = args.target_hz
+        diag["pitch_method"] = args.pitch_method
         diag["measured_hz"] = measured_hz
         diag["pitch_error_cents"] = cents_err
     save_feedback_spectrogram(
@@ -91,7 +103,16 @@ def main() -> None:
         "--target-hz",
         type=float,
         default=None,
-        help="Optional target fundamental in Hz to measure steady-state pitch and error in cents.",
+        help="Optional target in Hz (the measured partial: e.g. 2x the strike note for tubular "
+        "bells) to measure steady-state pitch and error in cents.",
+    )
+    p_analyze.add_argument(
+        "--pitch-method", choices=sorted(PITCH_METHODS), default="peak",
+        help="peak (default), phase (beating split modes), or center (unison clusters).",
+    )
+    p_analyze.add_argument(
+        "--window", type=float, nargs=2, default=(0.45, 1.45), metavar=("START", "END"),
+        help="Seconds analysed for pitch; use a window longer than one beat period for split modes.",
     )
     p_analyze.set_defaults(func=cmd_analyze)
 

@@ -19,9 +19,11 @@ from instruments import (
     cabinet_filter,
     measure_pitch,
     peaking_biquad,
+    phase_pitch,
     plucked_string,
     resonant_lowpass,
     saturate,
+    spectral_center,
     write_sf2,
     write_sfz,
 )

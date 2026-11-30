@@ -1,10 +1,13 @@
 """Generate a 7-string / 24-fret heavy rock electric guitar SF2 & SFZ instrument via audio-shmaudio.
 
-Synthesizes 82 mono 24-bit / 44.1 kHz samples spanning nearly 5 octaves (A1 MIDI 33 to F#6 MIDI 90):
-- 38 sustained samples (19 minor-third roots Bb1..E6 x 2 velocity layers: `v1` crunch, `v2` heavy rock roar)
-- 22 palm-mute samples (11 riff roots Bb1..E4 x 2 mute depths: `pm1` tight chug, `pm2` half-mute chunk)
-- 22 power-chord samples (11 riff roots Bb1..E4 x 2 articulations: `pc1` muted 5th, `pc2` sustained 5th+octave)
-  summed *before* pickup RLC & amp saturation so true chord intermodulation is baked into every note.
+Synthesizes 162 mono 24-bit / 44.1 kHz samples (per round robin) on 27 minor-third roots Bb0..E7 (MIDI 22..100);
+every patch maps the full MIDI keyboard (0..127) by stretching the outermost roots to the keyboard ends.
+Roots below the Bb1 7th string sit on a virtual Bb0 8th string; roots above E6 run past the 24th fret.
+- 54 sustained samples (27 roots x 2 velocity layers: `v1` crunch, `v2` heavy rock roar)
+- 54 palm-mute samples (27 roots x 2 mute depths: `pm1` tight chug, `pm2` half-mute chunk)
+- 54 power-chord samples (27 roots x 2 articulations: `pc1` muted 5th, `pc2` sustained 5th+octave)
+  voiced on adjacent strings and summed *before* pickup RLC & amp saturation so true chord intermodulation
+  is baked into every note.
 
 Exports 4 SFZ patches + a single 24-bit SoundFont 2.04 (`output/heavy_rock_guitar/heavy_rock_guitar.sf2`)
 with 4 presets and renders a multi-track heavy rock riff + solo demo via FluidSynth.
@@ -45,6 +48,7 @@ from spectral_foley import (  # noqa: E402
 )
 
 SR = 44100
+PITCH_MIN_HZ = 90.0  # Lowest frequency pitch is measured at; the cab high-pass removes sub-bass fundamentals
 SUSTAIN_DURATION = 3.8
 PM1_DURATION = 1.45
 PM2_DURATION = 1.60
@@ -63,6 +67,7 @@ class StringSpec:
     scale_mm: float
     b0: float
     h_detune_cents: float
+    virtual: bool = False  # Range-extension string that is not on the physical instrument
 
 
 @dataclass(frozen=True)
@@ -79,6 +84,7 @@ def _midi_to_hz(midi: int) -> float:
 
 
 STRING_SPECS: Dict[int, StringSpec] = {
+    8: StringSpec(8, "Bb0", _midi_to_hz(22), True, 700.0, 6.0e-5, 0.42, virtual=True),
     7: StringSpec(7, "Bb1", _midi_to_hz(34), True, 665.0, 5.5e-5, 0.44),
     6: StringSpec(6, "E2", _midi_to_hz(40), True, 647.7, 5.2e-5, 0.46),
     5: StringSpec(5, "A2", _midi_to_hz(45), True, 647.7, 4.5e-5, 0.50),
@@ -89,6 +95,10 @@ STRING_SPECS: Dict[int, StringSpec] = {
 }
 
 NOTE_SPECS: Tuple[NoteSpec, ...] = (
+    NoteSpec(22, "Bb0", _midi_to_hz(22), 8, 0),
+    NoteSpec(25, "Db1", _midi_to_hz(25), 8, 3),
+    NoteSpec(28, "E1", _midi_to_hz(28), 8, 6),
+    NoteSpec(31, "G1", _midi_to_hz(31), 8, 9),
     NoteSpec(34, "Bb1", _midi_to_hz(34), 7, 0),
     NoteSpec(37, "Db2", _midi_to_hz(37), 7, 3),
     NoteSpec(40, "E2", _midi_to_hz(40), 6, 0),
@@ -108,9 +118,17 @@ NOTE_SPECS: Tuple[NoteSpec, ...] = (
     NoteSpec(82, "Bb5", _midi_to_hz(82), 1, 18),
     NoteSpec(85, "Db6", _midi_to_hz(85), 1, 21),
     NoteSpec(88, "E6", _midi_to_hz(88), 1, 24),
+    NoteSpec(91, "G6", _midi_to_hz(91), 1, 27),
+    NoteSpec(94, "Bb6", _midi_to_hz(94), 1, 30),
+    NoteSpec(97, "Db7", _midi_to_hz(97), 1, 33),
+    NoteSpec(100, "E7", _midi_to_hz(100), 1, 36),
 )
 
-RIFF_MIDIS = {34, 37, 40, 43, 46, 49, 52, 55, 58, 61, 64}
+# Highest root of the riff register, where the velocity-switched combo patch swaps soft notes for palm mutes
+RIFF_TOP_MIDI = 64
+MAX_FRET = 24
+# Keyswitches for the master SFZ sit on the inaudible bottom keys so every other key stays playable
+KEYSWITCH_KEYS = {"Heavy Rock Lead": 0, "Rock Palm Mute": 1, "Rock PowerChord": 2, "Heavy Rock Combo": 3}
 
 # Heavy mahogany/maple set-neck body resonances (freq_hz, decay_sec, level)
 MAHOGANY_BODY_MODES: Tuple[Tuple[float, float, float], ...] = (
@@ -159,12 +177,9 @@ def pitch_window_for_mode(mode: str) -> Tuple[float, float]:
 
 
 def _measure_note_pitch(audio: np.ndarray, note: NoteSpec, mode: str) -> Tuple[Optional[float], Optional[float]]:
-    """Measure pitch, using the 2nd harmonic for sub-80 Hz palm mutes above the 64 Hz cab HPF slope."""
+    """Measure pitch; notes below 90 Hz read from a harmonic above the 64 Hz cab high-pass slope."""
     p_start, p_end = pitch_window_for_mode(mode)
-    if mode in ("pm1", "pm2", "pc1") and note.freq_hz < 80.0:
-        f2, cents = measure_pitch(audio, SR, note.freq_hz * 2.0, start_sec=p_start, end_sec=p_end)
-        return (round(f2 / 2.0, 4) if f2 is not None else None), cents
-    return measure_pitch(audio, SR, note.freq_hz, start_sec=p_start, end_sec=p_end)
+    return measure_pitch(audio, SR, note.freq_hz, start_sec=p_start, end_sec=p_end, min_hz=PITCH_MIN_HZ)
 
 
 _RR_BASE_PROFILES: Tuple[dict, ...] = (
@@ -376,7 +391,7 @@ def add_heavy_guitar_mechanics(
     if mode in ("v1", "v2"):
         symp_modes: List[Tuple[float, float, float]] = []
         for s_num, s_info in STRING_SPECS.items():
-            if s_num == spec.string_num:
+            if s_num == spec.string_num or s_info.virtual:
                 continue
             symp_modes.append((s_info.open_hz, 1.15, 0.85))
             if s_info.open_hz * 2.0 < sr * 0.45:
@@ -499,15 +514,27 @@ def heavy_rock_amp(
     return y.astype(np.float64)
 
 
-def _find_spec_for_midi(midi: int) -> Tuple[StringSpec, int]:
-    """Find best string/fret assignment for an arbitrary chord interval MIDI note."""
-    candidates = [s for s in STRING_SPECS.values() if midi >= round(69 + 12 * np.log2(s.open_hz))]
-    if not candidates:
-        spec = STRING_SPECS[7]
-        return spec, 0
-    best = min(candidates, key=lambda s: abs(midi - round(69 + 12 * np.log2(s.open_hz))))
-    open_midi = round(69 + 12 * np.log2(best.open_hz))
-    return best, max(0, midi - open_midi)
+def _open_midi(spec: StringSpec) -> int:
+    return round(69 + 12 * np.log2(spec.open_hz / 440.0))
+
+
+def _power_chord_voicing(midis: List[int]) -> List[Tuple[StringSpec, int]]:
+    """Assign each chord voice its own string, top voice first, at the lowest fret that keeps the shape playable.
+
+    Voices that cannot fit within MAX_FRET on a free string take an over-the-neck fret the waveguide still
+    models, and chords at the bottom of the range that run out of strings share one, so every root is covered.
+    """
+    used: set = set()
+    assigned: Dict[int, Tuple[StringSpec, int]] = {}
+    for midi in sorted(midis, reverse=True):
+        below = [s for s in STRING_SPECS.values() if midi >= _open_midi(s)]
+        below = below or [STRING_SPECS[max(STRING_SPECS)]]
+        free = [s for s in below if s.string_num not in used] or below
+        on_neck = [s for s in free if midi - _open_midi(s) <= MAX_FRET]
+        spec = min(on_neck or free, key=lambda s: midi - _open_midi(s))
+        used.add(spec.string_num)
+        assigned[midi] = (spec, max(0, midi - _open_midi(spec)))
+    return [assigned[m] for m in midis]
 
 
 def synthesize_power_chord(
@@ -524,20 +551,18 @@ def synthesize_power_chord(
     duration = duration_for_mode(mode)
     canvas = SpectralCanvas(duration=duration, sr=sr, seed=seed)
 
-    spec_root = STRING_SPECS[note.string_num]
     if mode == "pc1":
-        off0, off1 = rr["pc1_offsets"]
-        voices = [
-            (note.midi, note.freq_hz, spec_root, note.fret, off0, 1.00, 0.0),
-            (note.midi + 7, _midi_to_hz(note.midi + 7), *_find_spec_for_midi(note.midi + 7), off1, 0.78, 0.8),
-        ]
+        intervals = ((0, 1.00, 0.0), (7, 0.78, 0.8))
+        offsets = rr["pc1_offsets"]
     else:
-        off0, off1, off2 = rr["pc2_offsets"]
-        voices = [
-            (note.midi, note.freq_hz, spec_root, note.fret, off0, 1.00, 0.0),
-            (note.midi + 7, _midi_to_hz(note.midi + 7), *_find_spec_for_midi(note.midi + 7), off1, 0.76, 1.0),
-            (note.midi + 12, _midi_to_hz(note.midi + 12), *_find_spec_for_midi(note.midi + 12), off2, 0.56, -0.8),
-        ]
+        intervals = ((0, 1.00, 0.0), (7, 0.76, 1.0), (12, 0.56, -0.8))
+        offsets = rr["pc2_offsets"]
+    midis = [note.midi + iv for iv, _, _ in intervals]
+    voicing = _power_chord_voicing(midis)
+    voices = [
+        (m, _midi_to_hz(m), spec, fret, off, weight, detune)
+        for m, (spec, fret), off, (_, weight, detune) in zip(midis, voicing, offsets, intervals)
+    ]
 
     chord_sum = np.zeros(round(duration * sr), dtype=np.float64)
     for v_idx, (v_midi, v_hz, v_spec, v_fret, v_att, v_weight, detune_c) in enumerate(voices):
@@ -738,24 +763,24 @@ def _synth_worker(task: Tuple[NoteSpec, str, int, int, int, str]) -> dict:
     }
 
 
-def _root_key_bounds(notes: List[NoteSpec], idx: int, *, upper_max: int) -> Tuple[int, int]:
+def _root_key_bounds(notes: List[NoteSpec], idx: int) -> Tuple[int, int]:
+    """Cover each root +-1 key; the outermost roots stretch to the ends of the MIDI keyboard."""
     note = notes[idx]
-    lokey = 33 if idx == 0 else note.midi - 1
-    hikey = upper_max if idx == len(notes) - 1 else note.midi + 1
+    lokey = 0 if idx == 0 else note.midi - 1
+    hikey = 127 if idx == len(notes) - 1 else note.midi + 1
     return lokey, hikey
 
 
 def _build_rr_regions(
     notes: List[NoteSpec],
     *,
-    upper_max: int,
     layer_fn,
     round_robins: int,
 ) -> List[dict]:
     """Expand note/velocity definitions across `1..round_robins` SFZ `seq_position` slots."""
     regions: List[dict] = []
     for idx, note in enumerate(notes):
-        lokey, hikey = _root_key_bounds(notes, idx, upper_max=upper_max)
+        lokey, hikey = _root_key_bounds(notes, idx)
         for mode, lovel, hivel in layer_fn(note):
             for rr_idx in range(1, round_robins + 1):
                 reg = {
@@ -776,73 +801,76 @@ def _build_rr_regions(
 def _write_sfz_and_sf2_patches(out_dir: Path, round_robins: int = 4) -> List[str]:
     """Export 5 SFZ patches (with round robins + keyswitched master) and 24-bit `heavy_rock_guitar.sf2`."""
     all_notes = list(NOTE_SPECS)
-    riff_notes = [n for n in NOTE_SPECS if n.midi in RIFF_MIDIS]
 
     lead_regions = _build_rr_regions(
-        all_notes, upper_max=90, layer_fn=lambda _n: (("v1", 1, 72), ("v2", 73, 127)), round_robins=round_robins
+        all_notes, layer_fn=lambda _n: (("v1", 1, 72), ("v2", 73, 127)), round_robins=round_robins
     )
     pm_regions = _build_rr_regions(
-        riff_notes, upper_max=65, layer_fn=lambda _n: (("pm1", 1, 84), ("pm2", 85, 127)), round_robins=round_robins
+        all_notes, layer_fn=lambda _n: (("pm1", 1, 84), ("pm2", 85, 127)), round_robins=round_robins
     )
     pc_regions = _build_rr_regions(
-        riff_notes, upper_max=65, layer_fn=lambda _n: (("pc1", 1, 78), ("pc2", 79, 127)), round_robins=round_robins
+        all_notes, layer_fn=lambda _n: (("pc1", 1, 78), ("pc2", 79, 127)), round_robins=round_robins
     )
     combo_regions = _build_rr_regions(
         all_notes,
-        upper_max=90,
         layer_fn=lambda n: (("pm1", 1, 64), ("pm2", 65, 96), ("v2", 97, 127))
-        if n.midi in RIFF_MIDIS
+        if n.midi <= RIFF_TOP_MIDI
         else (("v1", 1, 72), ("v2", 73, 127)),
         round_robins=round_robins,
     )
 
     rr_tag = f"{round_robins}x RR" if round_robins > 1 else "1x"
+    key_tag = "C-1-G9, sampled Bb0-E7"
     write_sfz(
         out_dir / "heavy_rock_lead.sfz", lead_regions,
         attack=0.001, release=0.13, amp_veltrack=40.0,
-        header_comment=f"AudioShmaudio Heavy Rock Guitar - Lead/Riff Single Notes (A1-F#6, v1/v2, {rr_tag})",
+        header_comment=f"AudioShmaudio Heavy Rock Guitar - Lead/Riff Single Notes ({key_tag}, v1/v2, {rr_tag})",
     )
     write_sfz(
         out_dir / "heavy_rock_palm_mute.sfz", pm_regions,
         attack=0.001, release=0.075, amp_veltrack=55.0,
-        header_comment=f"AudioShmaudio Heavy Rock Guitar - Palm Mute (A1-F4, pm1/pm2, {rr_tag})",
+        header_comment=f"AudioShmaudio Heavy Rock Guitar - Palm Mute ({key_tag}, pm1/pm2, {rr_tag})",
     )
     write_sfz(
         out_dir / "heavy_rock_power_chord.sfz", pc_regions,
         attack=0.001, release=0.12, amp_veltrack=45.0,
-        header_comment=f"AudioShmaudio Heavy Rock Guitar - Amp Power Chords (A1-F4, pc1/pc2, {rr_tag})",
+        header_comment=f"AudioShmaudio Heavy Rock Guitar - Amp Power Chords ({key_tag}, pc1/pc2, {rr_tag})",
     )
     write_sfz(
         out_dir / "heavy_rock_combo.sfz", combo_regions,
         attack=0.001, release=0.11, amp_veltrack=42.0,
-        header_comment=f"AudioShmaudio Heavy Rock Guitar - Velocity-Switched Combo (A1-F#6, {rr_tag})",
+        header_comment=f"AudioShmaudio Heavy Rock Guitar - Velocity-Switched Combo ({key_tag}, {rr_tag})",
     )
     write_sfz(
         out_dir / "heavy_rock_guitar_master.sfz",
         groups=[
             {
-                "opcodes": {"sw_last": 24, "sw_label": "Heavy Rock Lead", "ampeg_release": 0.13, "amp_veltrack": 40.0},
+                "opcodes": {"sw_last": KEYSWITCH_KEYS["Heavy Rock Lead"], "sw_label": "Heavy Rock Lead", "ampeg_release": 0.13, "amp_veltrack": 40.0},
                 "regions": lead_regions,
             },
             {
-                "opcodes": {"sw_last": 25, "sw_label": "Rock Palm Mute", "ampeg_release": 0.075, "amp_veltrack": 55.0},
+                "opcodes": {"sw_last": KEYSWITCH_KEYS["Rock Palm Mute"], "sw_label": "Rock Palm Mute", "ampeg_release": 0.075, "amp_veltrack": 55.0},
                 "regions": pm_regions,
             },
             {
-                "opcodes": {"sw_last": 26, "sw_label": "Rock PowerChord", "ampeg_release": 0.12, "amp_veltrack": 45.0},
+                "opcodes": {"sw_last": KEYSWITCH_KEYS["Rock PowerChord"], "sw_label": "Rock PowerChord", "ampeg_release": 0.12, "amp_veltrack": 45.0},
                 "regions": pc_regions,
             },
             {
-                "opcodes": {"sw_last": 27, "sw_label": "Heavy Rock Combo", "ampeg_release": 0.11, "amp_veltrack": 42.0},
+                "opcodes": {"sw_last": KEYSWITCH_KEYS["Heavy Rock Combo"], "sw_label": "Heavy Rock Combo", "ampeg_release": 0.11, "amp_veltrack": 42.0},
                 "regions": combo_regions,
             },
         ],
         attack=0.001,
         release=0.12,
         amp_veltrack=42.0,
-        global_opcodes={"sw_lokey": 24, "sw_hikey": 27, "sw_default": 24},
+        global_opcodes={
+            "sw_lokey": min(KEYSWITCH_KEYS.values()),
+            "sw_hikey": max(KEYSWITCH_KEYS.values()),
+            "sw_default": KEYSWITCH_KEYS["Heavy Rock Lead"],
+        },
         header_comment=(
-            f"AudioShmaudio Heavy Rock Guitar Master Keyswitched SFZ (C1-D#1 switches, A1-F#6, {rr_tag})"
+            f"AudioShmaudio Heavy Rock Guitar Master Keyswitched SFZ (C-1-D#-1 switches, {key_tag}, {rr_tag})"
         ),
     )
 
@@ -891,7 +919,7 @@ def _write_sfz_and_sf2_patches(out_dir: Path, round_robins: int = 4) -> List[str
         ],
         bank_name="AudioShmaudio Heavy Rock Guitar",
         author="AudioShmaudio",
-        comment="7-string/24-fret Heavy Rock Guitar (A1-F#6): Lead, Palm Mute, Amp Power Chords, Combo",
+        comment="7-string/24-fret Heavy Rock Guitar (C-1-G9, sampled Bb0-E7): Lead, Palm Mute, Amp Power Chords, Combo",
         bit_depth=24,
         sample_root=out_dir,
     )
@@ -1244,7 +1272,7 @@ def run_full_pack(out_dir: Path, round_robins: int = 4) -> None:
 
     tasks: List[Tuple[NoteSpec, str, int, int, int, str]] = []
     for note in NOTE_SPECS:
-        modes = ["v1", "v2"] + (["pm1", "pm2", "pc1", "pc2"] if note.midi in RIFF_MIDIS else [])
+        modes = ["v1", "v2", "pm1", "pm2", "pc1", "pc2"]
         for m_idx, mode in enumerate(modes):
             for rr_idx in range(1, round_robins + 1):
                 seed = 8000 + note.midi * 131 + m_idx * 17 + rr_idx * 7

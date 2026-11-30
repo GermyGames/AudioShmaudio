@@ -662,8 +662,14 @@ def measure_pitch(
     start_sec: float = 0.45,
     end_sec: float = 1.45,
     tolerance_ratio: float = 0.06,
+    min_hz: Optional[float] = None,
 ) -> Tuple[Optional[float], Optional[float]]:
-    """Measure steady-state pitch in Hz and cents error via zero-padded parabolic FFT peak."""
+    """Measure steady-state pitch in Hz and cents error via zero-padded parabolic FFT peak.
+
+    With `min_hz`, a target below it is measured on its lowest harmonic at or above `min_hz` and
+    reported as the implied fundamental, for sub-bass notes whose fundamental a cabinet or
+    high-pass has removed.
+    """
     x = _as_finite_mono(audio)
     if sr <= 0:
         raise ValueError("Sample rate must be positive")
@@ -671,6 +677,13 @@ def measure_pitch(
         raise ValueError("target_hz must be above zero and below Nyquist")
     if not np.isfinite(tolerance_ratio) or not 0.0 < tolerance_ratio < 0.5:
         raise ValueError("tolerance_ratio must be in (0, 0.5)")
+    if min_hz is not None and not (np.isfinite(min_hz) and min_hz > 0.0):
+        raise ValueError("min_hz must be a positive frequency")
+    harmonic = max(1, math.ceil(min_hz / target_hz)) if min_hz is not None else 1
+    fundamental_hz = target_hz
+    target_hz = fundamental_hz * harmonic
+    if target_hz >= sr * 0.5:
+        raise ValueError("min_hz puts the measured harmonic above Nyquist")
     if x.size == 0:
         return None, None
 
@@ -710,9 +723,69 @@ def measure_pitch(
     else:
         delta = 0.0
 
-    f_meas = float((idx + delta) * sr / nfft)
-    cents = float(1200.0 * math.log2(f_meas / target_hz))
+    f_meas = float((idx + delta) * sr / nfft) / harmonic
+    cents = float(1200.0 * math.log2(f_meas / fundamental_hz))
     return round(f_meas, 4), round(cents, 3)
+
+
+def phase_pitch(audio: np.ndarray, sr: int, target_hz: float, *, start_sec: float = 0.45,
+                end_sec: float = 1.45, band_cents: float = 60.0) -> Tuple[Optional[float], Optional[float]]:
+    """Average instantaneous frequency of the partial near ``target_hz`` (phase-slope fit).
+
+    The partial is isolated with a smooth band mask around the target and its
+    analytic phase is unwrapped. For a split mode pair the phase winds at the
+    stronger component's rate however the pair beats, which is what the ear
+    hears; FFT peak picking would wander with the beat phase instead.
+    Returns ``(hz, cents)`` or ``(None, None)`` when the band is silent.
+    """
+    x = np.asarray(audio, dtype=np.float64)
+    if x.ndim == 2:
+        x = x.mean(axis=1)
+    lo, hi = int(start_sec * sr), min(x.size, int(end_sec * sr))
+    if hi - lo < int(0.1 * sr):
+        lo, hi = int(0.15 * x.size), int(0.85 * x.size)
+    seg = x[lo:hi]
+    nfft = 1 << (seg.size + 2 * sr // 10 - 1).bit_length()
+    spec = np.fft.fft(seg, nfft)
+    freqs = np.fft.fftfreq(nfft, 1.0 / sr)
+    cents = 1200.0 * np.log2(np.maximum(freqs, 1e-9) / target_hz)
+    mask = np.where((freqs > 0) & (np.abs(cents) < band_cents), np.cos(0.5 * np.pi * cents / band_cents) ** 2, 0.0)
+    z = np.fft.ifft(2.0 * spec * mask)[: seg.size]
+    if float(np.max(np.abs(z))) < 1e-9:
+        return None, None
+    edge = max(1, seg.size // 10)
+    t = np.arange(seg.size)[edge:-edge] / sr
+    phase = np.unwrap(np.angle(z))[edge:-edge]
+    hz = float(np.polyfit(t, phase, 1)[0] / (2.0 * np.pi))
+    if hz <= 0:
+        return None, None
+    return round(hz, 4), round(1200.0 * math.log2(hz / target_hz), 3)
+
+
+def spectral_center(audio: np.ndarray, sr: int, target_hz: float, *, start_sec: float = 0.45,
+                    end_sec: float = 1.45, window_cents: float = 40.0) -> Tuple[Optional[float], Optional[float]]:
+    """Power-weighted mean frequency within +/- ``window_cents`` of ``target_hz``.
+
+    Use for split mode pairs and unison clusters, where the ear hears the
+    weighted centre rather than whichever component happens to peak.
+    Returns ``(hz, cents)`` or ``(None, None)`` when the window is silent.
+    """
+    x = np.asarray(audio, dtype=np.float64)
+    if x.ndim == 2:
+        x = x.mean(axis=1)
+    lo, hi = int(start_sec * sr), min(x.size, int(end_sec * sr))
+    if hi - lo < int(0.1 * sr):
+        lo, hi = int(0.15 * x.size), int(0.85 * x.size)
+    seg = x[lo:hi] * np.hanning(hi - lo)
+    nfft = max(1 << 18, 1 << (seg.size - 1).bit_length())
+    power = np.abs(np.fft.rfft(seg, nfft)) ** 2
+    freqs = np.fft.rfftfreq(nfft, 1.0 / sr)
+    band = (freqs > target_hz * 2 ** (-window_cents / 1200)) & (freqs < target_hz * 2 ** (window_cents / 1200))
+    total = float(power[band].sum())
+    if total <= 1e-20:
+        return None, None
+    hz = float((freqs[band] * power[band]).sum() / total)
+    return round(hz, 4), round(1200.0 * math.log2(hz / target_hz), 3)
 
 
 def _append_sfz_regions(
@@ -902,7 +975,16 @@ def write_sf2(
     bit_depth: int = 24,
     sample_root: Optional[Union[str, os.PathLike]] = None,
 ) -> Path:
-    """Write a SoundFont 2.04 (.sf2) bank from preset definitions referencing mono or stereo WAVs."""
+    """Write a SoundFont 2.04 (.sf2) bank from preset definitions referencing mono or stereo WAVs.
+
+    Preset keys: ``name``, ``bank``, ``program``, ``regions``, ``attack``, ``release``
+    (seconds to reach -100 dB, so free-ringing instruments need several seconds), and
+    ``amp_veltrack`` (0-100, default 45 to match ``write_sfz``). Region keys:
+    ``sample``, ``pitch_keycenter``, ``lokey``/``hikey``, ``lovel``/``hivel``, ``tune``
+    (cents), ``pan`` (-1..1, mono only), and ``loop_mode`` (1 continuous, 3 until
+    release) with ``loop_start``/``loop_end`` in frames. The SF2 loop end is
+    exclusive; SFZ ``loop_end`` is inclusive, so subtract one when writing both.
+    """
     if bit_depth not in (16, 24):
         raise ValueError("bit_depth must be 16 or 24")
     preset_list = list(presets)
@@ -935,7 +1017,7 @@ def write_sf2(
 
         attack = float(p.get("attack", 0.001))
         release = float(p.get("release", 0.14))
-        amp_veltrack = float(p.get("amp_veltrack", 100.0))
+        amp_veltrack = float(p.get("amp_veltrack", 45.0))
         if not 0.0 <= amp_veltrack <= 100.0:
             raise ValueError(f"amp_veltrack must be in 0..100, got {amp_veltrack}")
 

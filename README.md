@@ -158,7 +158,73 @@ python examples/cavern_water_drops.py
 python examples/campfire_night.py
 python examples/sci_fi_airlock.py
 python examples/electric_guitar_samples.py --full
+python examples/wind_instrument_set.py
 ```
+
+The wind set includes tenor and alto saxophones, flute, clarinet, oboe, bassoon,
+trumpet, French horn, and trombone. It renders directly from coupled breath,
+reed/lip/jet and air-column models, with continuous slurs and pressure dynamics.
+No input samples, sampler playback, or measured impulse responses are used.
+Dry and room WAVs, exposed note studies, spectrograms, verification JSON and
+rebuildable source are written to `output/wind_instruments/`; the portable
+archive is `output/audioshmaudio_generated_winds.zip`. See
+[`wind_instruments.py`](skills/audio-shmaudio/scripts/wind_instruments.py) for
+the `Note`, `perform` and `synthesize` Python API. Tuning and spectral tests
+establish technical behavior; listening is needed to judge realism.
+
+The original saxophones were rejected in listening as sounding like a game
+console. They are not accepted realistic voices. Run
+`python examples/saxophone_revision.py` for a separate dry tenor candidate in
+`output/sax_revision_02/`. The new acoustic model includes a mouthpiece chamber
+and throat, tone-hole loading and separately delayed aperture radiation. It is
+an experimental middle-register prototype; lower-register stability, alto
+phrasing and full fingering coverage remain unfinished. The original pack is preserved.
+
+The revised tenor was described in listening as more natural. Its acoustic
+renderer is now shared in `reed_acoustics.py`, with instrument-specific geometry
+in `saxophone.py` and `clarinet.py`. The tenor listening baseline is preserved.
+Both clarinet studies in `output/clarinet_revision_01/` and
+`output/clarinet_revision_02/` were rejected in listening as artificial. An audit
+against published UNSW E3 spectral plots found that the generated soft opening
+still had almost flat odd harmonics. Revision 03 lowered reed feedback,
+compensated for fingering input loading and recalibrated pressure. The user
+found its opening good, but higher notes still electronic. That baseline is
+preserved in `output/clarinet_revision_03/`.
+`python examples/clarinet_revision.py` now generates `output/clarinet_revision_04/`.
+A larger mouthpiece cavity and a narrow connecting passage change the coupled
+upper resonances and reduce the excess third harmonic most strongly on the
+highest notes. The score, seed, reed recipe and phrase RMS remain the same.
+The user accepted revision 04 as "Close enough." Its WAV and `accepted_source/`
+snapshot are the clarinet listening baseline for this first-register phrase;
+full-range library behavior remains unfinished. No reference recordings are
+loaded into synthesis. The preferred tenor and earlier comparisons are preserved.
+
+`python examples/audit_clarinet_source.py` reproduces the generated-only source
+parameter sweep. The reference levels are approximate readings of published
+plots, not a validated perceptual benchmark or a claim of acoustic realism.
+
+Run `.venv/bin/python examples/wind_soundfont_pack.py --workers 4` to build all
+nine winds as individual SF2s and a combined `audioshmaudio_winds.sf2` bank in
+`output/wind_soundfonts_full/`, plus SFZ mappings and generated WAVs. Every
+preset covers all 128 MIDI keys at three velocities, with looped sustains.
+The script verifies combined and individual fonts through offline FluidSynth,
+renders sampler demos and collects the self-contained SF2s, reports and source
+in `output/audioshmaudio_wind_soundfonts_full.zip`.
+
+The previous restricted keyboard bundle was rejected as incomplete. Its
+replacement expands saxophone source material to MIDI 44–72 (tenor) and 49–77
+(alto), and clarinet material to 50–89 using a lossy register vent. A few low
+sax fingerings use nearby generated notes within three semitones. Native alto
+geometry supplies MIDI 67–74; the rest uses the generated tenor voicing scaled
+up five semitones. Keyboard
+extension roots are re-synthesized from phase-aligned cycles of the generated
+edge tones, with anti-aliasing and fresh attacks; they do not acquire seconds
+of attack latency when played low. The sampler transposes by at most six
+semitones between these octave-spaced extension roots. All nine play MIDI
+0–127; this is not a claim that an acoustic wind has that physical range.
+The six other winds retain their original models. Accepted phrase audio and
+source snapshots are preserved. Independent SoundFont notes do not retain air
+state across slurs. `README.txt` lists programs, source cores and listening status.
 
 Inspect an existing WAV at its native sample rate (optionally checking steady-state pitch accuracy with `--target-hz`), compare two passes, or stitch a folder of passes with [the CLI](skills/audio-shmaudio/scripts/cli.py):
 

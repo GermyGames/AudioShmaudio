@@ -11,7 +11,7 @@ from sample_pack import (
     Instrument, OfflineSynth, VelocityLayer, bake_loop, check_mapping, loop_seam_report, measure_cents,
     render_sample, sf2_regions, sfz_groups,
 )
-from instruments import phase_pitch, write_sf2
+from instruments import phase_pitch, write_sf2, resynthesize_periodic, measure_pitch
 
 SR = mi.SR
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -118,6 +118,27 @@ def test_bake_loop_rejects_a_crossfade_that_does_not_fit():
         bake_loop(np.zeros(SR), SR, 0.1, 0.9, 0.2)
 
 
+@pytest.mark.parametrize('key', [0, 127])
+def test_generated_keyboard_extensions_keep_pitch_and_a_prompt_attack(key):
+    t = np.arange(3*SR)/SR
+    source = .5*np.sin(2*np.pi*440*t)+.2*np.sin(2*np.pi*1320*t)
+    target = mi.midi_hz(key)
+    audio = resynthesize_periodic(source, SR, 440., target)
+    _, cents = measure_pitch(audio, SR, target, start_sec=1., end_sec=2.)
+    assert abs(cents) < .25
+    assert np.max(abs(audio[:round(.1*SR)])) > .1
+    assert np.max(abs(audio[-round(.1*SR):])) == 0.
+    if key == 0:
+        baked, start, end = bake_loop(audio, SR, .65, 2.1, .15, search=1./target)
+        report = loop_seam_report(baked, start, end, SR, round(.15*SR), audio)
+        assert report['seam_step_ratio'] < 1.5 and report['crossfade_dip_db'] < 2.
+    else:
+        segment = audio[SR:2*SR]*np.hanning(SR)
+        spectrum = abs(np.fft.rfft(segment))**2
+        frequencies = np.fft.rfftfreq(SR, 1/SR)
+        assert spectrum[abs(frequencies-target)<10].sum()/spectrum.sum() > .999
+
+
 def _tiny_instrument(**overrides):
     layers = (VelocityLayer(1, 64, 0.3, -6.0), VelocityLayer(65, 127, 0.8, -1.5))
     fields = dict(slug="kal", name="Test Kalimba", program=0, voice=mi.kalimba, lokey=66, hikey=71,
@@ -153,6 +174,42 @@ def test_rendered_samples_load_and_play_in_a_soundfont(tmp_path):
         synth.select(0, synth.load(sf2), 0, 0)
         played = synth.note(68, 100, 1.5).mean(axis=1)
     assert max(abs(c) for c in measure_cents(inst, played, 68, window=(0.3, 1.3))) < 1.0
+
+
+@pytest.mark.parametrize('low,high', [(60, 69), (67, 74), (50, 67), (69, 69)])
+def test_per_key_mapping_covers_arbitrary_ranges_without_transposition(low, high):
+    inst = _tiny_instrument(lokey=low, hikey=high, root_step=1)
+    inst.validate()
+    samples = [dict(midi=m, layer=l, take=t, sample=f's{m}{l}{t}.wav', channels=1)
+               for m in inst.roots for l in (1, 2) for t in (1, 2)]
+    regions = sf2_regions(inst, samples)
+    check_mapping(inst, regions)
+    assert inst.roots == tuple(range(low, high + 1))
+    assert all(r['lokey'] == r['hikey'] == r['pitch_keycenter'] for r in regions)
+    assert len(sfz_groups(inst, samples)[0]['regions']) == 2 * (high - low + 1)
+
+
+@pytest.mark.parametrize('low,high', [(44, 80), (49, 85), (50, 89), (69, 69)])
+def test_keyboard_extensions_cover_every_key_and_velocity_without_changing_core(low, high):
+    roots = tuple(sorted({0, 127, *range(low, high+1), *range(low-12, -1, -12),
+                          *range(high+12, 128, 12)}))
+    inst = _tiny_instrument(lokey=0, hikey=127, root_keys=roots, max_transpose=6)
+    inst.validate()
+    samples = [dict(midi=m, layer=l, take=t, sample=f's{m}{l}{t}.wav', channels=1)
+               for m in inst.roots for l in (1, 2) for t in (1, 2)]
+    regions = sf2_regions(inst, samples)
+    check_mapping(inst, regions)
+    for key in range(128):
+        for velocity in (1, 64, 65, 127):
+            matches = [r for r in regions if r['lokey'] <= key <= r['hikey']
+                       and r['lovel'] <= velocity <= r['hivel']]
+            assert len(matches) == 1
+            assert abs(matches[0]['pitch_keycenter']-key) <= 6
+            if low <= key <= high:
+                assert matches[0]['pitch_keycenter'] == key
+    broken = [r for r in regions if r['pitch_keycenter'] != low]
+    with pytest.raises(RuntimeError, match='missing or overlapping'):
+        check_mapping(inst, broken)
 
 
 def test_example_instrument_table_is_valid():

@@ -14,6 +14,7 @@ import ctypes as ct
 import ctypes.util
 import json
 import math
+import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import soundfile as sf
+from scipy.signal import correlate
 
 from instruments import measure_pitch, phase_pitch, spectral_center, write_sf2, write_sfz
 from modal_instruments import midi_hz
@@ -47,8 +49,11 @@ class VelocityLayer:
 class Instrument:
     """A playable instrument: a voice function plus its mapping and verification rules.
 
-    ``lokey``..``hikey`` must span a multiple of three keys; roots sit at the
-    centre of each three-key zone so no key is transposed more than a semitone.
+    By default roots sit at the centre of three-key zones, with at most a
+    semitone of transposition. ``root_step=1`` renders every key separately,
+    including instrument ranges that do not divide into three-key zones.
+    ``root_keys`` supports a mixed grid (dense acoustic core, sparse keyboard
+    extensions); ``max_transpose`` bounds the distance from every mapped key.
     """
     slug: str
     name: str
@@ -75,13 +80,27 @@ class Instrument:
     pan_width: float = 0.0
     description: str = ""
     family: str = "realistic"
+    root_step: int = 3
+    root_keys: Optional[Tuple[int, ...]] = None
+    max_transpose: int = 1
 
     @property
     def roots(self) -> Tuple[int, ...]:
-        return tuple(range(self.lokey + 1, self.hikey, 3))
+        if self.root_keys is not None:
+            return self.root_keys
+        return tuple(range(self.lokey + self.root_step // 2, self.hikey + 1, self.root_step))
 
     def validate(self) -> None:
-        if (self.hikey - self.lokey + 1) % 3:
+        if self.root_step not in (1, 3):
+            raise ValueError(f"{self.slug}: root_step must be 1 or 3")
+        if not 0 <= self.lokey <= self.hikey <= 127:
+            raise ValueError(f"{self.slug}: invalid MIDI key range")
+        if not 0 <= self.max_transpose <= 127:
+            raise ValueError(f'{self.slug}: invalid transposition limit')
+        if self.root_keys is not None and (not self.root_keys or tuple(sorted(set(self.root_keys))) != self.root_keys
+                or not all(isinstance(k, int) and self.lokey <= k <= self.hikey for k in self.root_keys)):
+            raise ValueError(f'{self.slug}: roots must be unique increasing keys inside the playing range')
+        if self.root_keys is None and (self.hikey - self.lokey + 1) % self.root_step:
             raise ValueError(f"{self.slug}: key span must be a multiple of three")
         if len(self.name) > 19:
             raise ValueError(f"{self.slug}: SF2 names are limited to 19 characters")
@@ -121,18 +140,19 @@ def bake_loop(audio: np.ndarray, sr: int, start: float, end: float, crossfade: f
     reference = mono[ls - length:ls]
     ref_norm = float(np.linalg.norm(reference)) + 1e-12
 
-    def score(candidate: int) -> float:
-        seg = mono[candidate - length:candidate]
-        return float(seg @ reference) / (ref_norm * (float(np.linalg.norm(seg)) + 1e-12))
-
-    # Keep the requested end (voices may be built periodic over it) unless
-    # another alignment is clearly better correlated.
-    nominal = score(le)
+    # Evaluate the same normalized sliding correlations in one FFT, rather
+    # than thousands of separate dot products for a sub-bass period search.
+    search_audio = mono[le-shift-length:le]
+    dot = correlate(search_audio, reference, mode='valid', method='fft')
+    squared = np.r_[0., np.cumsum(search_audio**2)]
+    norms = np.sqrt(np.maximum(0., squared[length:]-squared[:-length]))
+    scores = dot/(ref_norm*(norms+1e-12))
+    nominal = float(scores[-1])
     best, best_score = le, nominal
-    for candidate in range(le - shift, le):
-        value = score(candidate)
-        if value > best_score and value > nominal + 0.01:
-            best, best_score = candidate, value
+    if shift:
+        index = int(np.argmax(scores[:-1]))
+        if scores[index] > nominal + .01:
+            best, best_score = le-shift+index, float(scores[index])
     le = best
     rho = float(np.clip(best_score, 0.0, 1.0))
     w = np.linspace(0.0, 1.0, length)
@@ -232,7 +252,8 @@ def render_sample(inst: Instrument, midi: int, layer_index: int, take: int, out_
     pad = ((lead, 0),) + (((0, 0),) if audio.ndim == 2 else ())
     original = np.pad(audio, pad)
     if inst.loop is not None:
-        audio, loop_start, loop_end = bake_loop(audio, SR, *inst.loop)
+        audio, loop_start, loop_end = bake_loop(audio, SR, *inst.loop,
+                                               search=max(.02, 1./midi_hz(midi)))
         loop_start += lead
         loop_end += lead
     audio = np.pad(audio, pad)
@@ -255,7 +276,10 @@ def render_sample(inst: Instrument, midi: int, layer_index: int, take: int, out_
     tail_db = _db(mono[-int(0.02 * SR):])
     if inst.loop is None and tail_db > -60.0:
         problems.append(f"tail {tail_db:.1f} dB")
-    if abs(float(np.mean(mono))) > 2e-3:
+    # At sub-bass pitches an incomplete onset cycle has a nonzero finite
+    # average even when the oscillator has no DC. Check the sustained loop.
+    dc_body = mono[loop_start:loop_end] if loop_start is not None else mono
+    if abs(float(np.mean(dc_body))) > 2e-3:
         problems.append("dc offset")
     cents = measure_cents(inst, saved[lead:], midi)
     if any(c is None or abs(c) > inst.pitch_tolerance for c in cents):
@@ -285,7 +309,11 @@ def _centroid(x: np.ndarray) -> float:
 
 
 def _render_job(args: tuple) -> dict:
-    return render_sample(*args)
+    try:
+        return render_sample(*args)
+    except Exception as exc:
+        inst, key, layer, take, _ = args
+        raise RuntimeError(f'{inst.slug} MIDI {key}, layer {layer+1}, take {take+1}: {exc}') from exc
 
 
 def render_instrument(inst: Instrument, out_dir: Path, workers: int = 8) -> List[dict]:
@@ -294,7 +322,9 @@ def render_instrument(inst: Instrument, out_dir: Path, workers: int = 8) -> List
             for midi in inst.roots for layer in range(len(inst.layers)) for take in range(inst.takes)]
     if workers <= 1:
         return [_render_job(job) for job in jobs]
-    with ProcessPoolExecutor(max_workers=workers) as pool:
+    # Spawn is portable and does not fork an initialized numerical/audio runtime
+    # or require the Unix socket used by Python 3.14's default forkserver.
+    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context('spawn')) as pool:
         return list(pool.map(_render_job, jobs, chunksize=1))
 
 
@@ -303,7 +333,9 @@ def render_instrument(inst: Instrument, out_dir: Path, workers: int = 8) -> List
 # ---------------------------------------------------------------------------
 
 def _zones(inst: Instrument) -> List[Tuple[int, int, int]]:
-    return [(root, root - 1, root + 1) for root in inst.roots]
+    roots = inst.roots
+    boundaries = [inst.lokey] + [(a+b)//2+1 for a,b in zip(roots, roots[1:])] + [inst.hikey+1]
+    return [(root, boundaries[i], boundaries[i+1]-1) for i,root in enumerate(roots)]
 
 
 def _pan(inst: Instrument, root: int) -> float:
@@ -351,13 +383,16 @@ def sfz_groups(inst: Instrument, samples: Sequence[dict]) -> List[dict]:
 
 
 def check_mapping(inst: Instrument, regions: Sequence[dict]) -> None:
-    """Every key/velocity in range is covered exactly once, within a semitone of its root."""
-    keys = inst.hikey - inst.lokey + 1
+    """Cover every key/velocity once; only explicit keyboard extensions may stretch."""
+    low, high = inst.lokey, inst.hikey
+    keys = high - low + 1
     coverage = np.zeros((keys, 127), dtype=int)
     for r in regions:
-        if max(abs(r["lokey"] - r["pitch_keycenter"]), abs(r["hikey"] - r["pitch_keycenter"])) > 1:
-            raise RuntimeError(f"{inst.slug}: a sample is stretched more than a semitone")
-        coverage[r["lokey"] - inst.lokey:r["hikey"] - inst.lokey + 1, r["lovel"] - 1:r["hivel"]] += 1
+        if not (low <= r['lokey'] <= r['hikey'] <= high and 1 <= r['lovel'] <= r['hivel'] <= 127):
+            raise RuntimeError(f'{inst.slug}: region outside the declared key/velocity range')
+        if max(abs(r['lokey']-r['pitch_keycenter']), abs(r['hikey']-r['pitch_keycenter'])) > inst.max_transpose:
+            raise RuntimeError(f'{inst.slug}: sample exceeds its transposition limit')
+        coverage[r["lokey"] - low:r["hikey"] - low + 1, r["lovel"] - 1:r["hivel"]] += 1
     if not np.all(coverage == 1):
         raise RuntimeError(f"{inst.slug}: missing or overlapping regions")
 
@@ -523,20 +558,31 @@ def verify_soundfont(sf2_path: Path, instruments: Sequence[Instrument]) -> List[
         font = synth.load(sf2_path)
         for inst in instruments:
             synth.select(0, font, 0, inst.program)
-            report = dict(preset=inst.name, program=inst.program)
+            low, high = inst.lokey, inst.hikey
+            report = dict(preset=inst.name, program=inst.program, playable_keys=[low, high])
             velocities = sorted({v for layer in inst.layers for v in (layer.lovel, layer.hivel)})
-            for key in range(inst.lokey, inst.hikey + 1):
+            probe_seconds = max(.25, 3. * inst.attack)
+            min_peak, max_peak = float('inf'), 0.
+            for key in range(low, high + 1):
+                # Downward keyboard extension slows the stored attack along
+                # with pitch. Allow that real onset to finish before checking.
+                probe = probe_seconds * max(1., 2.**((inst.lokey-key)/12.))
                 for velocity in velocities:
-                    peak = float(np.max(np.abs(synth.note(key, velocity, 0.12))))
+                    peak = float(np.max(np.abs(synth.note(key, velocity, probe))))
                     if not np.isfinite(peak) or peak < 1e-5 or peak >= 0.999:
                         raise RuntimeError(f"{inst.name}: bad playback {key=} {velocity=} {peak=}")
-            outside = [k for k in (inst.lokey - 1, inst.hikey + 1) if 0 <= k <= 127]
+                    min_peak, max_peak = min(min_peak,peak), max(max_peak,peak)
+            report['key_velocity_checks'] = (high-low+1)*len(velocities)
+            report['tested_velocities'] = velocities
+            report['minimum_tested_peak'] = min_peak
+            report['maximum_tested_peak'] = max_peak
+            outside = [k for k in (low - 1, high + 1) if 0 <= k <= 127]
             for key in outside:
-                if float(np.max(np.abs(synth.note(key, 100, 0.12)))) > 1e-6:
+                if float(np.max(np.abs(synth.note(key, 100, probe_seconds)))) > 1e-6:
                     raise RuntimeError(f"{inst.name}: key {key} outside the range sounds")
             hold = 6.0 if inst.loop is not None else 3.0
             checks = []
-            for key in (inst.lokey, (inst.lokey + inst.hikey) // 2, inst.hikey):
+            for key in range(low, high+1):
                 audio = synth.note(key, 100, hold)
                 window = (2.0, 5.0) if inst.loop is not None else inst.pitch_window
                 cents = measure_cents(inst, audio if inst.channel_offsets else audio.mean(axis=1), key,
@@ -545,7 +591,7 @@ def verify_soundfont(sf2_path: Path, instruments: Sequence[Instrument]) -> List[
                     raise RuntimeError(f"{inst.name}: playback pitch {key=} {cents}")
                 checks.append(dict(key=key, cents=cents))
             report["playback_pitch"] = checks
-            middle = inst.roots[len(inst.roots) // 2] + 1
+            middle = min(inst.hikey, inst.roots[len(inst.roots) // 2] + 1)
             # Struck notes: loudness of the first half second. Sustained notes: the
             # held level, so a softer, slower swell is not mistaken for a level seam.
             span = (2.0, 3.0) if inst.loop is not None else (0.0, 0.5)
@@ -572,6 +618,11 @@ def verify_soundfont(sf2_path: Path, instruments: Sequence[Instrument]) -> List[
                 if abs(late - early) > 4.0:
                     raise RuntimeError(f"{inst.name}: loop does not sustain ({early:.1f} -> {late:.1f} dB)")
                 report["loop_sustain_change_db"] = round(late - early, 2)
+            released = synth.note(middle, 100, 1.0 + inst.release + .15, hold=1.0).mean(axis=1)
+            release_tail = _db(released[-round(.05 * SR):])
+            if release_tail > -65.0:
+                raise RuntimeError(f"{inst.name}: note-off did not release ({release_tail:.1f} dB)")
+            report["release_tail_rms_db"] = round(release_tail, 2)
             reports.append(report)
     return reports
 

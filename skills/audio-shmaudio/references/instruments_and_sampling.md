@@ -1,5 +1,105 @@
 # Physical Instruments, Amps, and DAW Sampling
 
+## Directly generated winds (especially saxophones)
+
+**Listening correction:** The initial tenor/alto saxophones were rejected as
+game-console-like. Their technical checks did not establish realism. Preserve
+the old output for comparison, and do not describe it as an accepted saxophone
+set. `saxophone.py` now contains a separate experimental acoustic network with
+a mouthpiece chamber and throat, finite-volume cone/tone-hole modes, dynamic
+reed displacement flow, and independently delayed aperture radiation. Run
+`examples/saxophone_revision.py` for a dry tenor middle-register candidate and an
+aligned comparison. `prototype_phrase` accepts `Note` events in concert MIDI
+60..69 (tenor) or 67..74 (alto); its lower register and full fingering coverage
+remain unfinished. Alto phrasing is also unstable and is not included in the
+listening preview. This is a candidate for listening, not a finished replacement.
+`harmonic_fraction` catches wrong fundamentals beneath tuned upper partials;
+it is a register check, not a realism score.
+
+The user subsequently described the dry tenor revision as more natural. That
+is a useful listening direction, not validation of its unfinished range. Its
+rendering is now factored into `reed_acoustics.py`: positive acoustic networks,
+dynamic reed coupling, air-field projection during fingering changes, separate
+aperture radiation and phrase control. `saxophone.py` owns sax geometry/source
+parameters; `clarinet.py` supplies a cylindrical tube, mouthpiece cavity,
+tone-hole lattice and bell instead. The first clarinet study was rejected in
+listening as too artificial. Its revision 02 uses series viscous/inertial slit
+loss, turbulence tied to the inertial flow share, a softer pressure range and
+14 ms key opening. Intermediate passive networks move the ports gradually;
+air state is projected through those bases instead of stepping radiation from
+closed to fully open. The score, main tube and microphone remain the same.
+Revision 02 was also rejected as still extremely artificial. An acoustic audit
+using the published [UNSW E3 plots](https://phys.unsw.edu.au/music/clarinet/E3.html)
+found that its generated soft opening kept harmonics 3 and 5 near the strength
+of the fundamental. Revision 03 reduces effective reed feedback, compensates
+for each fingering's input loading and recalibrates breath pressure. Its first
+opening has a much steeper harmonic falloff, which is a necessary correction,
+not validation of realism. The user found revision 03's opening good but its
+higher notes still electronic. Inspecting the published
+[G4](https://phys.unsw.edu.au/music/clarinet/G4.html) and
+[A4](https://phys.unsw.edu.au/music/clarinet/A4.html) plots exposed an excessive
+third harmonic and too uniform an odd/even balance in those generated notes.
+`examples/clarinet_revision.py` now exports revision 04, a D3-G4 candidate
+with a 3 cm³ mouthpiece cavity connected through an effective 30 mm passage
+of 5.5 mm radius. These are design parameters, not measured replica dimensions.
+The resulting coupled resonances differ most in the upper first register;
+the reed recipe, score and RMS remain the same. No output EQ is applied.
+The user accepted revision 04 as "Close enough." Preserve its WAV and
+`accepted_source/` snapshot as the demonstrated clarinet phrase baseline;
+this does not establish full-range library behavior. The source sweeps use
+generated signals and approximate plot readings; they load no reference
+recordings. Preserve the preferred tenor, partially approved clarinet revision
+03, rejected clarinets and source snapshots during experiments.
+
+`register_report` additionally rejects energy confined to an upper subset of
+harmonics: a pure 440 Hz tone cannot be accepted as a 220 Hz note just because
+it lies on that lower harmonic lattice. A missing fundamental with significant
+2f and 3f components remains valid. These checks establish the sounding note,
+not whether a listener finds the tone convincing.
+
+For other winds and reproducing the rejected saxophones, the original
+[wind_instruments.py](../scripts/wind_instruments.py) contains `tenor_sax`,
+`alto_sax`, `clarinet`, `oboe`, `bassoon`, `flute`, `trumpet`, `french_horn`,
+and `trombone`. `examples/wind_instrument_set.py` exports original dry and room
+performances, exposed note studies, spectrograms, JSON checks, and a source archive.
+No audio file is read by these voices. No sampled playback or measured IR is used.
+
+The model couples Bernoulli volume flow through a nonlinear reed/lip to passive
+air-column resonances at 4x sample rate, then decimates with an anti-alias filter.
+Conical reed bores admit every harmonic; the cylindrical clarinet emphasizes odd
+modes. Reed mass, spring, damping and inelastic closure are inside the feedback
+loop. Brass uses an outward lip oscillator. Flute uses a reduced saturating jet
+feedback model driven by the fundamental bore mode, rather than a full jet-flow
+simulation. Frequency-dependent radiation and generated breath complete the dry
+microphone signal. These are reduced models, not measured instrument replicas.
+
+```python
+from wind_instruments import Note, perform
+
+audio = perform("tenor_sax", [
+    Note(.1, 1.5, 50, .3, bend=-15, end_dynamic=.75),
+    Note(1.6, .5, 57, .7, tongue=False),
+    Note(2.1, 1.5, 62, .7, tongue=False, end_dynamic=.3),
+], seed=7)  # 44.1 kHz dry mono, includes 0.45 s release tail
+```
+
+`Note` uses concert-pitch MIDI keys, seconds and dynamics in `[0, 1]`.
+`tongue=False` preserves air-column and excitation state when the preceding gate
+reaches the new note. Separate notes with a gap for a new breath. `bend` specifies
+an initial scoop in cents. `end_dynamic` shapes a pressure swell or diminuendo,
+changing spectral balance as well as level. `perform(..., vibrato=0)` disables
+delayed vibrato for tuning checks. `synthesize(slug, midi, dynamic=.65,
+duration=2., seed=7)` renders one note. `VOICES[slug].keys` gives supported sounding
+ranges; brass deliberately covers comfortable registers rather than pedal tones.
+
+Numba compiles the sample feedback loop. A calibration probe corrects reed/lip
+loading by adjusting tube length. Only scalar corrections and radiation levels
+are cached, never audio. Export through `SpectralCanvas.render_mix`, optionally
+using `add_room` for a generated space. Compare dry sax performances first: room
+effects cannot establish a convincing reed tone. Check register extremes,
+pressure changes, legato transitions, tuning and tails; do not call numerical
+checks proof of realism or claim listening unless audio was actually auditioned.
+
 Use [instruments.py](../scripts/instruments.py) (re-exported by [spectral_foley.py](../scripts/spectral_foley.py) and exposed on `FoleyLayer`) when building realistic plucked strings, tube amplification, speaker cabinets, and DAW-ready multisample packs.
 
 ## Core instrument & amp API

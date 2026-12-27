@@ -654,6 +654,39 @@ def plucked_string(
     return out
 
 
+def resynthesize_periodic(audio, sr, source_hz, target_hz, *, duration=3.6):
+    """Prepare a pitched extension from a generated instrument's steady body.
+
+    Average aligned cycles, remove harmonics above the new Nyquist limit and
+    synthesize at the exact requested frequency. A fresh attack avoids pitch
+    transposition turning a normal onset into seconds of keyboard latency.
+    Callers supply newly generated audio, not an external recording.
+    """
+    x = _as_finite_mono(audio)
+    if sr <= 0 or not 0. < source_hz < sr/2 or not 0. < target_hz < sr/2:
+        raise ValueError('Extension frequencies must be positive and below Nyquist')
+    if not np.isfinite(duration) or duration <= .2:
+        raise ValueError('Extension duration must exceed 0.2 seconds')
+    hz, _ = measure_pitch(x, sr, source_hz, start_sec=.7, end_sec=2.)
+    if hz is None or len(x) < round(2.*sr):
+        raise ValueError('A generated extension needs two seconds of stable source audio')
+    cycles = int(1.3*hz)-1
+    if cycles < 8:
+        raise ValueError('Cycle averaging needs at least eight source periods')
+    positions = round(.7*sr)+(np.arange(cycles)[:,None]+np.arange(1024)/1024.)*sr/hz
+    cycle = np.interp(positions.ravel(), np.arange(len(x)), x).reshape(cycles,1024).mean(axis=0)
+    spectrum = np.fft.rfft(cycle)
+    spectrum[0] = 0.  # the periodic body must not carry a pressure/DC offset
+    spectrum[int(.45*sr/target_hz)+1:] = 0.
+    cycle = np.fft.irfft(spectrum, n=1024)
+    phase = (np.arange(round(duration*sr))*target_hz/sr % 1.)*1024
+    output = np.interp(phase, np.arange(1025), np.r_[cycle,cycle[0]])
+    attack, release = round(.035*sr), round(.1*sr)
+    output[:attack] *= .5-.5*np.cos(np.linspace(0.,np.pi,attack))
+    output[-release:] *= .5+.5*np.cos(np.linspace(0.,np.pi,release))
+    return np.pad(output, (0, round(.2*sr)))
+
+
 def measure_pitch(
     audio: np.ndarray,
     sr: int,
